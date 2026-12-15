@@ -83,8 +83,10 @@ def stop_our_voice():
     if voice_app is None:
         return True
     app = voice_app
-    # Voice can still be connecting, so "Stop Voice" may appear late.
-    wait_for(lambda: menu_item(app, "Session", "Stop Voice") is not None, 5.0)
+    # While voice connects, the menu still says "Start Voice", which looks like off. So voice
+    # counts as stopped only after "Stop Voice" was seen and pressed.
+    if not wait_for(lambda: menu_item(app, "Session", "Stop Voice") is not None, 15.0):
+        return False
     # The menu takes about a second to show that voice ended, so press again only after that.
     for _ in range(4):
         press_menu(app, "Stop Voice")
@@ -199,7 +201,8 @@ def open_by_voice(app):
     # Stop voice as soon as it connects. Skydive then shows the text box by itself, so there is
     # no need to expand the voice screen first.
     if not stop_our_voice():
-        fail(7, "could not confirm that Skydive's voice is off. The task was not sent.")
+        fail(7, "could not confirm that Skydive's voice is off. The task was not sent. "
+                "Does Skydive have microphone permission?")
     wait_for(lambda: the_box(app) is not None, 2.0)
     box = show_box(app)
     if box is None:
