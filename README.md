@@ -33,7 +33,7 @@ The report back part needs the session to be open in the Claude desktop app. Fro
 ## Read this first
 
 - **Skydive controls your whole Mac**, with whatever you're logged in to. Only send it things you'd be fine with it clicking through.
-- **Your mic turns on for a few seconds.** Skydive ignores typed text from scripts unless its box was opened by voice. So the script starts voice, turns it off, then types. If it can't confirm voice is off, it doesn't send the task and tells you.
+- **Your mic turns on for a few seconds.** Skydive ignores typed text from scripts unless its box was opened by voice. So the script starts voice, turns it off, then types. If it can't confirm voice is off, it doesn't send the task and tells you. Claude won't ask about this before each task, so only install the skill if you're OK with it.
 - **The report comes back as a chat message.** If Skydive read a sketchy web page, text from that page can end up in your Claude Code session. The skill tells Claude to treat the report as data, but that's an instruction, not a lock. Don't use report back with sites you don't trust.
 - **Accessibility permission covers everything you run in that app**, not just this script. If you're not OK with that, don't install it.
 - Don't type while it's typing.
