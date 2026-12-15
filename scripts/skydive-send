@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Type a task into OpenAI Skydive (ChatGPT computer use on macOS) and submit it.
+
+usage:
+  skydive-send "<task>"          send the task; refuses if the box already holds text
+  skydive-send -                 read the task from standard input (safest for quotes and $)
+  skydive-send --force "<task>"  replace text that is already in the box
+  skydive-send --status          report whether Skydive and its box are ready; changes nothing
+  skydive-send --reply-to "<title>" [--reply-link <claude://...>] "<task>"
+                                 also ask Skydive to type its answer, starting "SKYDIVE REPORT:",
+                                 into that Claude Code session in the Claude desktop app
+
+Skydive has no API. Its only input is an overlay box, and while Skydive is idle in typing mode
+that box ignores keys sent by programs. It accepts them if the box was opened by starting voice.
+So the script opens the box that way, turns voice off again before it types, types the task and
+presses Return. The microphone can be live for a few seconds. Keys are posted to Skydive's
+process only, so they cannot land in another app.
+
+Needs: Skydive installed and signed in, with microphone permission; Accessibility permission
+for the app that runs this script; and PyObjC (run setup.sh once).
+
+Exit codes: 0 accepted, 1 usage, 2 Skydive or its box not found or not usable, 3 the box holds
+text, 5 the box did not take the text (Return not sent), 6 Return was sent but acceptance was not
+seen, 7 voice could not be confirmed off (task not sent), 8 PyObjC is missing.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+VENV = os.path.join(os.path.dirname(HERE), ".venv")
+VENV_PYTHON = os.path.join(VENV, "bin", "python3")
+
+if os.path.realpath(sys.prefix) != os.path.realpath(VENV) and os.path.exists(VENV_PYTHON):
+    os.execv(VENV_PYTHON, [VENV_PYTHON, os.path.realpath(__file__), *sys.argv[1:]])
+
+try:
+    from AppKit import NSRunningApplication
+    from ApplicationServices import (
+        AXUIElementCopyAttributeValue,
+        AXUIElementCreateApplication,
+        AXUIElementPerformAction,
+        AXUIElementSetAttributeValue,
+    )
+    from Quartz import (
+        CGEventCreateKeyboardEvent,
+        CGEventKeyboardSetUnicodeString,
+        CGEventPostToPid,
+        CGEventSetFlags,
+    )
+except ImportError:
+    print(f"skydive-send: PyObjC is missing. Run once: bash {os.path.join(HERE, 'setup.sh')}", file=sys.stderr)
+    sys.exit(8)
+
+BUNDLE_ID = "com.openai.sky.dive"
+LAUNCHER_TITLE = "Skydive Launcher"
+RETURN_KEYCODE = 36
+SPACE_KEYCODE = 49
+DELETE_KEYCODE = 51
+CHUNK_UNITS = 20  # the most UTF-16 units one key event carries
+
+
+voice_app = None  # set while a voice session that this script started may be live
+
+
+def fail(code, message):
+    print(f"skydive-send: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def voice_is_off(app):
+    # "Start Voice" must be readable: a menu that cannot be read proves nothing.
+    return (menu_item(app, "Session", "Start Voice") is not None
+            and menu_item(app, "Session", "Stop Voice") is None)
+
+
+def stop_our_voice():
+    """Turn off voice that this script turned on. True only when it is confirmed off."""
+    global voice_app
+    if voice_app is None:
+        return True
+    app = voice_app
+    # Voice can still be connecting, so "Stop Voice" may appear late.
+    wait_for(lambda: menu_item(app, "Session", "Stop Voice") is not None, 5.0)
+    def off():
+        press_menu(app, "Stop Voice")
+        time.sleep(0.3)
+        return voice_is_off(app)
+    if not wait_for(off, 6.0):
+        return False
+    voice_app = None
+    return True
+
+
+def attr(element, name):
+    err, value = AXUIElementCopyAttributeValue(element, name, None)
+    return value if err == 0 else None
+
+
+def walk(element):
+    yield element
+    for child in attr(element, "AXChildren") or []:
+        yield from walk(child)
+
+
+def running_skydive_pids():
+    return [a.processIdentifier()
+            for a in NSRunningApplication.runningApplicationsWithBundleIdentifier_(BUNDLE_ID)]
+
+
+def launchers_of(app):
+    return [w for w in attr(app, "AXWindows") or [] if attr(w, "AXTitle") == LAUNCHER_TITLE]
+
+
+def menu_item(app, menu_title, item_title):
+    for top in attr(attr(app, "AXMenuBar"), "AXChildren") or []:
+        if attr(top, "AXTitle") != menu_title:
+            continue
+        for menu in attr(top, "AXChildren") or []:
+            for item in attr(menu, "AXChildren") or []:
+                if attr(item, "AXTitle") == item_title:
+                    return item
+    return None
+
+
+def press_menu(app, title, menu="Session"):
+    item = menu_item(app, menu, title)
+    if item is None:
+        return False
+    AXUIElementPerformAction(item, "AXPress")
+    return True
+
+
+def in_overlay(app, role, description=None):
+    return [e for w in launchers_of(app) for e in walk(w)
+            if attr(e, "AXRole") == role and (description is None or attr(e, "AXDescription") == description)]
+
+
+def press_button(app, description):
+    buttons = in_overlay(app, "AXButton", description)
+    if not buttons:
+        return False
+    AXUIElementPerformAction(buttons[-1], "AXPress")
+    return True
+
+
+def get_app(start):
+    """Return (pid, app, started_here)."""
+    pids = running_skydive_pids()
+    started = False
+    if not pids and start:
+        subprocess.run(["open", "-g", "-b", BUNDLE_ID], check=False)
+        started = wait_for(lambda: len(running_skydive_pids()) > 0, 15.0)
+        pids = running_skydive_pids()
+    if not pids:
+        fail(2, "Skydive is not running." if not start else "Skydive could not be started. Is it installed?")
+    if len(pids) > 1:
+        fail(2, f"more than one Skydive is running (pids {pids}); refusing to choose.")
+    app = AXUIElementCreateApplication(pids[0])
+    # A freshly started Skydive needs a moment before its menu bar answers.
+    if not wait_for(lambda: attr(app, "AXMenuBar") is not None, 10.0):
+        fail(2, "cannot read Skydive's menus. Give the app that runs this script Accessibility "
+                "permission in System Settings > Privacy & Security > Accessibility.")
+    if started:
+        time.sleep(4.0)  # its own overlay opens late; acting sooner races it
+    return pids[0], app, started
+
+
+def the_box(app):
+    boxes = in_overlay(app, "AXTextArea")
+    if len(boxes) > 1:
+        fail(2, f"expected one text box in the Skydive overlay, found {len(boxes)}.")
+    return boxes[0] if boxes else None
+
+
+def show_box(app):
+    """Expand a collapsed voice overlay, which hides the text box. Returns the box or None."""
+    def shown():
+        if the_box(app) is not None:
+            return True
+        press_button(app, "Expand voice input")  # ignored while voice connects, so press again
+        time.sleep(0.5)
+        return False
+    wait_for(shown, 12.0)
+    return the_box(app)
+
+
+def open_by_voice(app):
+    """Open the closed overlay by starting voice, then turn voice off. Returns the text box."""
+    global voice_app
+    if menu_item(app, "Session", "Start Voice") is None:
+        fail(2, "Skydive's 'Session > Start Voice' menu item was not found.")
+    voice_app = app
+    press_menu(app, "Start Voice")
+    show_box(app)
+    if not stop_our_voice():
+        fail(7, "could not confirm that Skydive's voice is off. The task was not sent.")
+    box = the_box(app)
+    if box is None:
+        fail(2, "Skydive opened, but its text box was not found. Does Skydive have microphone permission?")
+    return box
+
+
+def close_overlay(app, may_stop):
+    """Close the overlay. 'Stop Skydive and Hide Composer' would end a running task, so it is
+    used only right after this script itself started Skydive."""
+    if not press_menu(app, "Hide Composer"):
+        if not may_stop or not press_menu(app, "Stop Skydive and Hide Composer"):
+            fail(2, "Skydive's box does not take typed keys, and the script cannot tell whether a task is "
+                    "running, so it left Skydive alone. When Skydive is done, choose Session > Stop Skydive "
+                    "and Hide Composer in Skydive's menu bar, then try again.")
+    if not wait_for(lambda: not launchers_of(app), 5.0):
+        fail(2, "Skydive's overlay did not close.")
+    time.sleep(1.0)
+
+
+def post(pid, keycode, text=None, hold=0.04):
+    # Build both events before posting, so a failure cannot leave a key held down.
+    down = CGEventCreateKeyboardEvent(None, keycode, True)
+    up = CGEventCreateKeyboardEvent(None, keycode, False)
+    if down is None or up is None:
+        fail(5, "could not create key events; Return was not sent.")
+    for event in (down, up):
+        CGEventSetFlags(event, 0)  # ignore any modifier key the user is holding
+        if text:
+            CGEventKeyboardSetUnicodeString(event, len(text.encode("utf-16-le")) // 2, text)
+    CGEventPostToPid(pid, down)
+    time.sleep(hold)
+    CGEventPostToPid(pid, up)
+    time.sleep(hold)
+
+
+def wait_for(check, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.1)
+    return check()
+
+
+def status():
+    pid, app, _started = get_app(start=False)
+    box = the_box(app)
+    if box is None:
+        print(f"Skydive pid {pid}; no text box open.")
+        return
+    draft = box_value(box)
+    if draft is None:
+        fail(2, "Skydive's text box could not be read.")
+    print(f"Skydive pid {pid}; box {'empty' if not draft else f'holds text ({len(draft)} characters)'}.")
+
+
+def chunks(text):
+    """Split into pieces of at most CHUNK_UNITS UTF-16 units, never inside a character."""
+    piece, units = "", 0
+    for ch in text:
+        size = len(ch.encode("utf-16-le")) // 2
+        if units + size > CHUNK_UNITS:
+            yield piece
+            piece, units = "", 0
+        piece, units = piece + ch, units + size
+    if piece:
+        yield piece
+
+
+def box_value(box):
+    """The box's text, or None when it cannot be read. An unreadable box is never called empty."""
+    err, value = AXUIElementCopyAttributeValue(box, "AXValue", None)
+    return value if err == 0 else None
+
+
+def clear(pid, app, box):
+    """Select all and delete. False means the box ignored the Delete key."""
+    # The menu item, not Command-A: key positions differ between keyboard layouts.
+    press_menu(app, "Select All", menu="Edit")
+    time.sleep(0.2)
+    post(pid, DELETE_KEYCODE)
+    if wait_for(lambda: box_value(box) == "", 1.5):
+        return True
+    # Idle typing mode. Emptying it this way brings back "Hide Composer", so the caller can
+    # reopen the box through voice.
+    AXUIElementSetAttributeValue(box, "AXValue", "")
+    wait_for(lambda: menu_item(app, "Session", "Hide Composer") is not None, 2.0)
+    return False
+
+
+def focus(app, box):
+    AXUIElementSetAttributeValue(app, "AXFrontmost", True)
+    for window in launchers_of(app):
+        AXUIElementPerformAction(window, "AXRaise")
+    AXUIElementSetAttributeValue(box, "AXFocused", True)
+    time.sleep(0.3)
+
+
+def takes_keys(pid, app, box):
+    """Type one letter into the empty box and delete it. False means the box ignores program keys."""
+    focus(app, box)
+    post(pid, 0, text="a")
+    if not wait_for(lambda: box_value(box) == "a", 1.5):
+        return False
+    post(pid, DELETE_KEYCODE)
+    if not wait_for(lambda: box_value(box) == "", 1.5):
+        fail(5, "the box did not clear; Return was not sent.")
+    return True
+
+
+def check_draft(box, force):
+    draft = box_value(box)
+    if draft is None:
+        fail(2, "Skydive's text box could not be read. Nothing was typed.")
+    if draft and not force:
+        fail(3, f"the Skydive box already holds text ({len(draft)} characters). Use --force to replace it.")
+    return draft
+
+
+def ready(pid, app, box, draft):
+    if draft:
+        focus(app, box)
+        if not clear(pid, app, box):
+            return False
+    return takes_keys(pid, app, box)
+
+
+def send(task, force):
+    # A line break would submit early, so a task is always one paragraph.
+    task = " ".join(task.split())
+    if not task:
+        fail(1, "the task is empty.")
+    pid, app, started = get_app(start=True)
+
+    box = None
+    if launchers_of(app):
+        if menu_item(app, "Session", "Stop Voice") is not None:
+            show_box(app)
+        box = the_box(app)
+        if box is None:
+            # A just-started Skydive can show an overlay that Accessibility cannot read.
+            close_overlay(app, may_stop=started)
+    if box is None:
+        box = open_by_voice(app)
+
+    if not ready(pid, app, box, check_draft(box, force)):
+        # Idle typing mode ignores program keys. Reopen the box through voice.
+        close_overlay(app, may_stop=False)
+        box = open_by_voice(app)
+        if not ready(pid, app, box, check_draft(box, force)):
+            fail(5, "the Skydive box does not take typed keys; Return was not sent.")
+
+    for piece in chunks(task):
+        # A lone space is ignored as text, so it goes as its real key.
+        post(pid, SPACE_KEYCODE, hold=0.008) if piece == " " else post(pid, 0, text=piece, hold=0.008)
+    if not wait_for(lambda: box_value(box) == task, 3.0):
+        fail(5, "the text in the box does not match the task; Return was not sent. "
+                "Some of the task may still be in the box.")
+    post(pid, RETURN_KEYCODE)
+    if not wait_for(lambda: box_value(box) == "", 3.0):
+        fail(6, "Return was sent, but the script did not see Skydive take the task. Check Skydive before sending again.")
+    print("Skydive accepted the task.")
+
+
+REPLY_TEMPLATE = (
+    "\n\nWhen you are done, report back: open the Claude desktop app and open the Claude Code "
+    "session titled \"{title}\"{link_part}. Click that session's message box, type your answer as one "
+    "message that starts with \"SKYDIVE REPORT:\", and press Return. Change nothing else in Claude.")
+
+
+def with_reply(task, title, link):
+    link_part = f" (direct link: {link})" if link else ""
+    return task.strip() + REPLY_TEMPLATE.format(title=title, link_part=link_part)
+
+
+def main(argv):
+    force = False
+    title = link = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--force":
+            force = True
+        elif argv[i] == "--reply-to" and i + 1 < len(argv):
+            title = argv[i + 1]; i += 1
+        elif argv[i] == "--reply-link" and i + 1 < len(argv):
+            link = argv[i + 1]; i += 1
+        else:
+            rest.append(argv[i])
+        i += 1
+    if rest == ["--status"] and not (force or title or link):
+        status()
+    elif len(rest) == 1 and not rest[0].startswith("--") and not (link and not title):
+        if title is not None and (not title.strip() or '"' in title or not title.isprintable()):
+            fail(1, "--reply-to needs a session title without double quotes or line breaks.")
+        if link is not None and not re.fullmatch(r"claude://[A-Za-z0-9._~/?&=%:+-]+", link):
+            fail(1, "--reply-link must be a claude:// link.")
+        task = sys.stdin.read() if rest[0] == "-" else rest[0]
+        if not task.strip():
+            fail(1, "the task is empty.")
+        send(with_reply(task, title, link) if title else task, force=force)
+    else:
+        fail(1, 'usage: skydive-send [--force] [--reply-to "<Claude session title>" [--reply-link <claude:// link>]] "<task>" (or - for standard input)'
+                " | skydive-send --status")
+
+
+if __name__ == "__main__":
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: sys.exit(130))
+    try:
+        main(sys.argv[1:])
+    finally:
+        if not stop_our_voice():
+            print("skydive-send: WARNING: Skydive's microphone may still be on. Check Skydive.", file=sys.stderr)
