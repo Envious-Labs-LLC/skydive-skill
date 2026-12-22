@@ -1,6 +1,7 @@
 ---
 name: skydive
 description: Hand a task to OpenAI Skydive (ChatGPT's computer use app for macOS) by typing it into Skydive's overlay box, and optionally get Skydive's answer back in this Claude Code session. Use when the user asks to "send this to Skydive", "have Skydive do X", "run this through Skydive", or wants Claude Code and Skydive to work together on a Mac task.
+argument-hint: "[task for Skydive]"
 ---
 
 # Skydive
@@ -16,10 +17,10 @@ Skydive (`com.openai.sky.dive`) lets ChatGPT see the Mac's screen and click and 
 
 ## How to send
 
-Pass the task on standard input with a quoted heredoc, so the shell never runs anything inside it. `<skill>` is this file's folder.
+Pass the task on standard input with a quoted heredoc, so the shell never runs anything inside it. If a command below shows a variable name instead of a real path, replace it with this file's folder.
 
 ```bash
-<skill>/scripts/skydive-send - <<'SKYDIVE_TASK'
+"${CLAUDE_SKILL_DIR}/scripts/skydive-send" - <<'SKYDIVE_TASK'
 the whole task
 SKYDIVE_TASK
 ```
@@ -40,7 +41,7 @@ Exit 0 prints `Skydive accepted the task.` That means accepted, not done.
 | 5 | The box did not take the text | Return was not sent. Part of the task may still be in the box. Ask before using `--force`. |
 | 6 | Return was sent but acceptance was not seen | Ask the user to look at Skydive. Do not resend without checking. |
 | 7 | Voice could not be confirmed off | The task was not sent. Tell the user to check Skydive's microphone now. |
-| 8 | PyObjC is missing | Run `<skill>/scripts/setup.sh` once. |
+| 8 | PyObjC is missing | Run `"${CLAUDE_SKILL_DIR}/scripts/setup.sh"` once. |
 
 If the output has a WARNING about the microphone, tell the user at once.
 
