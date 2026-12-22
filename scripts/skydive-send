@@ -25,6 +25,7 @@ seen, 7 voice could not be confirmed off (task not sent), 8 PyObjC is missing.
 """
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -52,7 +53,7 @@ try:
         CGEventSetFlags,
     )
 except ImportError:
-    print(f"skydive-send: PyObjC is missing. Run once: bash {os.path.join(HERE, 'setup.sh')}", file=sys.stderr)
+    print(f"skydive-send: PyObjC is missing. Run once: bash {shlex.quote(os.path.join(HERE, 'setup.sh'))}", file=sys.stderr)
     sys.exit(8)
 
 BUNDLE_ID = "com.openai.sky.dive"
